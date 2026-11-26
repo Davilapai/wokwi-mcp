@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.wokwi-profile/
+*.png
