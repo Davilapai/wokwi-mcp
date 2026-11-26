@@ -27,6 +27,8 @@ console.log('1) Unit checks: catalog & diagram helpers');
 {
   const leds = listParts({ category: 'leds' });
   assert.ok(leds.some((p) => p.type === 'wokwi-led'), 'wokwi-led missing from catalog');
+  assert.equal(getPartInfo('board-lm35'), null, 'Unrenderable board-lm35 should be excluded from catalog');
+  assert.ok(getPartInfo('board-esp32-devkit-v1')?.pins.includes('D34'), 'board-esp32-devkit-v1 missing from catalog');
 
   const uno = getPartInfo('wokwi-arduino-uno');
   assert.ok(uno && uno.pins.includes('13') && uno.pins.includes('GND.1'), 'Arduino Uno pins missing');
@@ -132,6 +134,33 @@ try {
   // Verify libraries.txt & sketch.ino readable back
   const libs = parseToolJson(await client.callTool({ name: 'wokwi_get_file', arguments: { filename: 'libraries.txt' } }));
   assert.ok(libs.content.includes('LiquidCrystal I2C'));
+
+  // Regression: concurrent creation of multiple new files after libraries.txt must not concatenate names or race
+  const [f1, f2] = await Promise.all([
+    client.callTool({ name: 'wokwi_set_file', arguments: { filename: 'pantalla.h', content: '// pantalla\n' } }),
+    client.callTool({ name: 'wokwi_set_file', arguments: { filename: 'cancion.h', content: '// cancion\n' } }),
+  ]);
+  assert.equal(parseToolJson(f1).filename, 'pantalla.h');
+  assert.equal(parseToolJson(f2).filename, 'cancion.h');
+  const h1 = parseToolJson(await client.callTool({ name: 'wokwi_get_file', arguments: { filename: 'pantalla.h' } }));
+  const h2 = parseToolJson(await client.callTool({ name: 'wokwi_get_file', arguments: { filename: 'cancion.h' } }));
+  assert.equal(h1.content, '// pantalla\n');
+  assert.equal(h2.content, '// cancion\n');
+  console.log('   Concurrent multi-file creation verified (pantalla.h, cancion.h)');
+
+  // Regression: detect "Board not found" render errors from live canvas
+  const brokenBoard = parseToolJson(
+    await client.callTool({
+      name: 'wokwi_add_part',
+      arguments: { type: 'board-lm35', id: 'lm_bad', top: 0, left: -120, strict: false },
+    }),
+  );
+  assert.ok(
+    brokenBoard.renderErrors?.some((e) => e.includes('board-lm35')),
+    `Expected renderErrors for board-lm35, got ${JSON.stringify(brokenBoard)}`,
+  );
+  parseToolJson(await client.callTool({ name: 'wokwi_remove_part', arguments: { id: 'lm_bad' } }));
+  console.log(`   Live renderErrors verified: ${brokenBoard.renderErrors.join('; ')}`);
 
   // Verify strict validation rejects invalid pin via MCP
   const invalidConn = await client.callTool({

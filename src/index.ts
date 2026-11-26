@@ -209,7 +209,7 @@ server.registerTool(
         await browser.openProject(boardOrUrl);
       }
 
-      const { renderedElements } = await browser.writeDiagram(diagram);
+      const { renderedElements, renderErrors } = await browser.writeDiagram(diagram);
       const updatedFiles = ['diagram.json'];
 
       if (code !== undefined) {
@@ -236,6 +236,7 @@ server.registerTool(
         partCount: diagram.parts.length,
         connectionCount: diagram.connections.length,
         renderedElements,
+        ...(renderErrors.length ? { renderErrors } : {}),
         diagram,
         validation,
       };
@@ -257,8 +258,8 @@ server.registerTool(
       const current = await browser.readDiagram();
       const { diagram, part } = addPart(current, { type, id, top, left, rotate, attrs });
       const validation = assertValidDiagram(diagram, strict ?? true);
-      const { renderedElements } = await browser.writeDiagram(diagram);
-      return { added: part, renderedElements, validation };
+      const { renderedElements, renderErrors } = await browser.writeDiagram(diagram);
+      return { added: part, renderedElements, ...(renderErrors.length ? { renderErrors } : {}), validation };
     }),
 );
 
@@ -281,8 +282,8 @@ server.registerTool(
       const current = await browser.readDiagram();
       const { diagram, part } = updatePart(current, id, { top, left, rotate, attrs });
       const validation = assertValidDiagram(diagram, strict ?? true);
-      await browser.writeDiagram(diagram);
-      return { updated: part, validation };
+      const { renderErrors } = await browser.writeDiagram(diagram);
+      return { updated: part, ...(renderErrors.length ? { renderErrors } : {}), validation };
     }),
 );
 
@@ -364,8 +365,14 @@ server.registerTool(
       if (filename === 'diagram.json') {
         const parsed = normalizeDiagram(JSON.parse(content) as Partial<Diagram>);
         const validation = assertValidDiagram(parsed, true);
-        const { renderedElements } = await browser.writeDiagram(parsed);
-        return { filename, bytes: content.length, renderedElements, validation };
+        const { renderedElements, renderErrors } = await browser.writeDiagram(parsed);
+        return {
+          filename,
+          bytes: content.length,
+          renderedElements,
+          ...(renderErrors.length ? { renderErrors } : {}),
+          validation,
+        };
       }
       await browser.writeFile(filename, content);
       return { filename, bytes: content.length };

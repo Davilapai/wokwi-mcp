@@ -64,6 +64,14 @@ function resolveProjectUrl(boardOrUrl: string): string {
 export class WokwiBrowser {
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  // ponytail: single-page promise queue; fine while one Chromium tab is active
+  private queue: Promise<unknown> = Promise.resolve();
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
 
   private get headless(): boolean {
     const v = process.env.WOKWI_HEADLESS?.toLowerCase();
@@ -112,26 +120,28 @@ export class WokwiBrowser {
   }
 
   async openProject(boardOrUrl: string): Promise<{ url: string; title: string; files: string[] }> {
-    const url = resolveProjectUrl(boardOrUrl);
-    const page = await this.ensurePage();
+    return this.serialize(async () => {
+      const url = resolveProjectUrl(boardOrUrl);
+      const page = await this.ensurePage();
 
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('.monaco-editor', { timeout: 25000 });
-    await page.waitForFunction(
-      () => {
-        const w = window as unknown as { monaco?: { editor?: { getModels: () => unknown[] } } };
-        return Boolean(w.monaco?.editor && w.monaco.editor.getModels().length > 0);
-      },
-      { timeout: 15000 },
-    );
-    await page.waitForTimeout(600);
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('.monaco-editor', { timeout: 25000 });
+      await page.waitForFunction(
+        () => {
+          const w = window as unknown as { monaco?: { editor?: { getModels: () => unknown[] } } };
+          return Boolean(w.monaco?.editor && w.monaco.editor.getModels().length > 0);
+        },
+        { timeout: 15000 },
+      );
+      await page.waitForTimeout(600);
 
-    const files = await this.listFiles();
-    return {
-      url: page.url(),
-      title: await page.title(),
-      files,
-    };
+      const files = await this._listFiles();
+      return {
+        url: page.url(),
+        title: await page.title(),
+        files,
+      };
+    });
   }
 
   getCurrentUrl(): string | null {
@@ -140,6 +150,10 @@ export class WokwiBrowser {
   }
 
   async listFiles(): Promise<string[]> {
+    return this.serialize(() => this._listFiles());
+  }
+
+  private async _listFiles(): Promise<string[]> {
     const page = this.requireOpenProject();
     const names = await page.evaluate((specialList: string[]) => {
       const special = new Set(specialList);
@@ -207,16 +221,17 @@ export class WokwiBrowser {
     }
 
     if (!createIfMissing) {
-      const available = await this.listFiles();
+      const available = await this._listFiles();
       throw new Error(`File "${filename}" not found. Available files: ${available.join(', ')}`);
     }
 
     // Create new file via Wokwi's tab dropdown menu
     await page.locator('button[class*="tabs_dropdown"]').first().click();
     await page.locator('[role="menuitem"]', { hasText: /^New file/i }).first().click();
-    await page.waitForTimeout(250);
-    await page.keyboard.type(filename);
-    await page.keyboard.press('Enter');
+    const nameInput = page.locator('[role="dialog"] input[type="text"], [role="dialog"] input:not([type])').first();
+    await nameInput.waitFor({ state: 'visible', timeout: 3000 });
+    await nameInput.fill(filename);
+    await nameInput.press('Enter');
 
     await page.waitForFunction(
       (name: string) => {
@@ -235,6 +250,10 @@ export class WokwiBrowser {
   }
 
   async readFile(filename: string): Promise<string> {
+    return this.serialize(() => this._readFile(filename));
+  }
+
+  private async _readFile(filename: string): Promise<string> {
     const page = await this.ensureFileModel(filename, false);
     const value = await page.evaluate((name: string) => {
       const w = window as unknown as {
@@ -257,6 +276,10 @@ export class WokwiBrowser {
   }
 
   async writeFile(filename: string, content: string): Promise<void> {
+    return this.serialize(() => this._writeFile(filename, content));
+  }
+
+  private async _writeFile(filename: string, content: string): Promise<void> {
     const page = await this.ensureFileModel(filename, true);
     const updated = await page.evaluate(
       ({ name, text }: { name: string; text: string }) => {
@@ -287,62 +310,77 @@ export class WokwiBrowser {
   }
 
   async readDiagram(): Promise<Diagram> {
-    const raw = await this.readFile('diagram.json');
-    const parsed = JSON.parse(raw) as Partial<Diagram>;
-    return normalizeDiagram(parsed);
+    return this.serialize(async () => {
+      const raw = await this._readFile('diagram.json');
+      const parsed = JSON.parse(raw) as Partial<Diagram>;
+      return normalizeDiagram(parsed);
+    });
   }
 
-  async writeDiagram(diagram: Diagram): Promise<{ renderedElements: number }> {
-    await this.writeFile('diagram.json', JSON.stringify(diagram, null, 2));
-    const page = this.requireOpenProject();
-    // Allow React/custom elements to sync the live Wokwi canvas
-    await page.waitForTimeout(450);
-    const renderedElements = await page.evaluate(() => {
-      return Array.from(document.querySelectorAll('*')).filter((el) => {
-        const tag = el.tagName.toLowerCase();
-        return tag.startsWith('wokwi-') || tag.startsWith('board-');
-      }).length;
+  async writeDiagram(diagram: Diagram): Promise<{ renderedElements: number; renderErrors: string[] }> {
+    return this.serialize(async () => {
+      await this._writeFile('diagram.json', JSON.stringify(diagram, null, 2));
+      const page = this.requireOpenProject();
+      // Allow React/custom elements to sync the live Wokwi canvas
+      await page.waitForTimeout(500);
+      return page.evaluate(() => {
+        const items = Array.from(document.querySelectorAll('[class*="diagram-part_diagramItem"]'));
+        const renderErrors: string[] = [];
+        for (const el of items) {
+          const text = (el.textContent ?? '').trim();
+          const m = text.match(/^Board not found\s*(.+)$/i);
+          if (m) {
+            renderErrors.push(`Board not found: ${m[1].trim()}`);
+          }
+        }
+        return {
+          renderedElements: items.length - renderErrors.length,
+          renderErrors,
+        };
+      });
     });
-    return { renderedElements };
   }
 
   async fitAndScreenshot(scope: 'circuit' | 'full' = 'circuit'): Promise<{ base64: string; mimeType: 'image/png' }> {
-    const page = this.requireOpenProject();
+    return this.serialize(async () => {
+      const page = this.requireOpenProject();
 
-    // Fit diagram view cleanly before capture
-    try {
-      const zoomBtn = page.locator('button[aria-label="Zoom, grid, and more"]').first();
-      if ((await zoomBtn.count()) > 0) {
-        await zoomBtn.click({ timeout: 3000 });
-        const fitItem = page.locator('[role="menuitem"]', { hasText: /^Fit/i }).first();
-        if ((await fitItem.count()) > 0) {
-          await fitItem.click({ timeout: 3000 });
+      // Fit diagram view cleanly before capture
+      try {
+        const zoomBtn = page.locator('button[aria-label="Zoom, grid, and more"]').first();
+        if ((await zoomBtn.count()) > 0) {
+          await zoomBtn.click({ timeout: 3000 });
+          const fitItem = page.locator('[role="menuitem"]', { hasText: /^Fit/i }).first();
+          if ((await fitItem.count()) > 0) {
+            await fitItem.click({ timeout: 3000 });
+          }
+          await page.keyboard.press('Escape');
+          await page
+            .locator('[role="menu"]')
+            .first()
+            .waitFor({ state: 'hidden', timeout: 1500 })
+            .catch(() => {});
+          await page.mouse.move(0, 0).catch(() => {});
+          await page.waitForTimeout(350);
         }
-        await page.keyboard.press('Escape');
-        await page
-          .locator('[role="menu"]')
-          .first()
-          .waitFor({ state: 'hidden', timeout: 1500 })
-          .catch(() => {});
-        await page.waitForTimeout(350);
+      } catch {
+        await page.keyboard.press('Escape').catch(() => {});
       }
-    } catch {
-      await page.keyboard.press('Escape').catch(() => {});
-    }
 
-    let buffer: Buffer;
-    if (scope === 'circuit') {
-      const viewer = page.locator('div[class*="diagram-editor_viewer"]').first();
-      if ((await viewer.count()) > 0) {
-        buffer = await viewer.screenshot({ type: 'png' });
+      let buffer: Buffer;
+      if (scope === 'circuit') {
+        const viewer = page.locator('div[class*="diagram-editor_viewer"]').first();
+        if ((await viewer.count()) > 0) {
+          buffer = await viewer.screenshot({ type: 'png' });
+        } else {
+          buffer = await page.screenshot({ type: 'png' });
+        }
       } else {
         buffer = await page.screenshot({ type: 'png' });
       }
-    } else {
-      buffer = await page.screenshot({ type: 'png' });
-    }
 
-    return { base64: buffer.toString('base64'), mimeType: 'image/png' };
+      return { base64: buffer.toString('base64'), mimeType: 'image/png' };
+    });
   }
 
   async saveProject(options: { name?: string; unlisted?: boolean } = {}): Promise<{
@@ -350,75 +388,79 @@ export class WokwiBrowser {
     saved: boolean;
     message: string;
   }> {
-    const page = this.requireOpenProject();
-    const saveBtn = page.locator('button', { hasText: /^Save$/ }).first();
-    if ((await saveBtn.count()) === 0) {
-      throw new Error('Save button not found in Wokwi UI');
-    }
-    if (await saveBtn.isDisabled()) {
-      return {
-        url: page.url(),
-        saved: !page.url().includes('/projects/new/'),
-        message: 'No unsaved changes (Save button is disabled).',
-      };
-    }
-
-    await saveBtn.click();
-    await page.waitForTimeout(800);
-
-    const dialog = page.locator('[role="dialog"]').first();
-    if ((await dialog.count()) > 0) {
-      const dialogText = (await dialog.textContent()) ?? '';
-      if (/sign in|log in/i.test(dialogText) && !/Save Your Project/i.test(dialogText)) {
+    return this.serialize(async () => {
+      const page = this.requireOpenProject();
+      const saveBtn = page.locator('button', { hasText: /^Save$/ }).first();
+      if ((await saveBtn.count()) === 0) {
+        throw new Error('Save button not found in Wokwi UI');
+      }
+      if (await saveBtn.isDisabled()) {
         return {
           url: page.url(),
-          saved: false,
-          message:
-            'Wokwi requires signing in to save this project. Sign in inside the open browser window and retry.',
+          saved: !page.url().includes('/projects/new/'),
+          message: 'No unsaved changes (Save button is disabled).',
         };
       }
 
-      if (options.name) {
-        const nameInput = dialog.locator('input[type="text"], input:not([type])').first();
-        if ((await nameInput.count()) > 0) {
-          await nameInput.fill(options.name);
+      await saveBtn.click();
+      await page.waitForTimeout(800);
+
+      const dialog = page.locator('[role="dialog"]').first();
+      if ((await dialog.count()) > 0) {
+        const dialogText = (await dialog.textContent()) ?? '';
+        if (/sign in|log in/i.test(dialogText) && !/Save Your Project/i.test(dialogText)) {
+          return {
+            url: page.url(),
+            saved: false,
+            message:
+              'Wokwi requires signing in to save this project. Sign in inside the open browser window and retry.',
+          };
         }
-      }
 
-      if (options.unlisted) {
-        const unlistedOpt = dialog.locator('label', { hasText: /Unlisted/i }).first();
-        if ((await unlistedOpt.count()) > 0) {
-          await unlistedOpt.click().catch(() => {});
+        if (options.name) {
+          const nameInput = dialog.locator('input[type="text"], input:not([type])').first();
+          if ((await nameInput.count()) > 0) {
+            await nameInput.fill(options.name);
+          }
         }
+
+        if (options.unlisted) {
+          const unlistedOpt = dialog.locator('label', { hasText: /Unlisted/i }).first();
+          if ((await unlistedOpt.count()) > 0) {
+            await unlistedOpt.click().catch(() => {});
+          }
+        }
+
+        const confirmSave = dialog.locator('button', { hasText: /^Save$/ }).first();
+        if ((await confirmSave.count()) > 0) {
+          await confirmSave.click();
+        }
+
+        await page
+          .waitForFunction(() => !location.pathname.includes('/projects/new/'), { timeout: 10000 })
+          .catch(() => {});
+        await page.waitForTimeout(500);
       }
 
-      const confirmSave = dialog.locator('button', { hasText: /^Save$/ }).first();
-      if ((await confirmSave.count()) > 0) {
-        await confirmSave.click();
-      }
-
-      await page
-        .waitForFunction(() => !location.pathname.includes('/projects/new/'), { timeout: 10000 })
-        .catch(() => {});
-      await page.waitForTimeout(500);
-    }
-
-    const finalUrl = page.url();
-    const saved = !finalUrl.includes('/projects/new/');
-    return {
-      url: finalUrl,
-      saved,
-      message: saved
-        ? `Project saved at ${finalUrl}`
-        : 'Save was triggered, but URL did not change (Wokwi may require sign-in or confirmation in the browser).',
-    };
+      const finalUrl = page.url();
+      const saved = !finalUrl.includes('/projects/new/');
+      return {
+        url: finalUrl,
+        saved,
+        message: saved
+          ? `Project saved at ${finalUrl}`
+          : 'Save was triggered, but URL did not change (Wokwi may require sign-in or confirmation in the browser).',
+      };
+    });
   }
 
   async close(): Promise<void> {
-    if (this.context) {
-      await this.context.close().catch(() => {});
-      this.context = null;
-      this.page = null;
-    }
+    return this.serialize(async () => {
+      if (this.context) {
+        await this.context.close().catch(() => {});
+        this.context = null;
+        this.page = null;
+      }
+    });
   }
 }

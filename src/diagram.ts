@@ -34,6 +34,7 @@ const SHORT_PREFIXES: Record<string, string> = {
   'wokwi-arduino-nano': 'nano',
   'wokwi-arduino-mega': 'mega',
   'board-esp32-devkit-c-v4': 'esp',
+  'board-esp32-devkit-v1': 'esp',
   'wokwi-pi-pico': 'pico',
   'wokwi-resistor': 'r',
   'wokwi-led': 'led',

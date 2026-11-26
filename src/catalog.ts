@@ -25,9 +25,18 @@ export const PROJECT_TEMPLATES = [
 export const linter = new DiagramLinter();
 export const registry = linter.getRegistry();
 
+// ponytail: boards present in @wokwi/diagram-lint but missing from wokwi.com's live renderer; live renderErrors in browser.ts catches any future ones
+const UNRENDERABLE_BOARDS = new Set([
+  'board-esp32-cam',
+  'board-lm35',
+  'board-stm32-blackpill',
+]);
+
 const partsIndex = new Map<string, PartDefinition>();
 for (const part of partDefinitions) {
-  partsIndex.set(part.type, part);
+  if (!UNRENDERABLE_BOARDS.has(part.type)) {
+    partsIndex.set(part.type, part);
+  }
 }
 
 let remoteBoardsLoaded = false;
@@ -44,6 +53,7 @@ export async function loadRemoteBoards(): Promise<{ loaded: number; alreadyLoade
   const loaded = registry.loadBoardsBundle(bundle);
   for (const boardId of Object.keys(bundle)) {
     const type = `board-${boardId}`;
+    if (UNRENDERABLE_BOARDS.has(type)) continue;
     partsIndex.set(type, {
       type,
       pins: registry.getPins(type),
